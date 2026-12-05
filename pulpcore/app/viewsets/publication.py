@@ -58,9 +58,7 @@ class RepositoryThroughVersionFilter(Filter):
             )
 
         repository = NamedModelViewSet.get_resource(value, Repository)
-        return qs.filter(
-            Q(repository_version__repository=repository) | Q(unversioned_repository=repository)
-        )
+        return qs.filter(Q(repository_version__repository=repository))
 
 
 class PublicationFilter(BaseFilterSet):
