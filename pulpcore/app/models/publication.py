@@ -111,7 +111,7 @@ class Publication(MasterModel):
     pass_through = models.BooleanField(default=False)
     checkpoint = models.BooleanField(default=False)
 
-    repository_version = models.ForeignKey("RepositoryVersion", null=True, on_delete=models.CASCADE)
+    repository_version = models.ForeignKey("RepositoryVersion", on_delete=models.CASCADE)
     pulp_domain = models.ForeignKey("Domain", default=get_domain_pk, on_delete=models.PROTECT)
 
     @classmethod

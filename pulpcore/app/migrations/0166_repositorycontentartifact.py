@@ -10,7 +10,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('core', '0165_publication_seq_publication_unversioned_repository_and_more'),
+        ('core', '0163_repository_versioned_and_more'),
     ]
 
     operations = [
