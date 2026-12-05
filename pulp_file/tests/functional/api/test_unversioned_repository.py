@@ -94,7 +94,7 @@ def test_same_relative_path_replaces_content(
 def test_unversioned_restrictions(file_bindings, file_repository_factory, unversioned_repo):
     """
     Verify that unversioned repositories reject `autopublish`, `retain_checkpoints`,
-    `retain_repo_versions`, a change of `versioned` and checkpoint publications.
+    `retain_repo_versions`, a change of `versioned` and publications.
     """
     with pytest.raises(ApiException) as exc:
         file_repository_factory(versioned=False, autopublish=True)
@@ -118,6 +118,10 @@ def test_unversioned_restrictions(file_bindings, file_repository_factory, unvers
         file_bindings.RepositoriesFileApi.partial_update(
             unversioned_repo.pulp_href, {"versioned": True}
         )
+    assert exc.value.status == 400
+
+    with pytest.raises(ApiException) as exc:
+        file_bindings.PublicationsFileApi.create({"repository": unversioned_repo.pulp_href})
     assert exc.value.status == 400
 
     with pytest.raises(ApiException) as exc:
@@ -264,96 +268,6 @@ def test_pull_through_adds_content(
     assert hashlib.sha256(download(distribution, "1.iso")).hexdigest() == expected_digest
 
 
-### Publications ###
-
-
-@pytest.mark.parallel
-def test_publication_serves_published_content(
-    file_bindings,
-    unversioned_repo,
-    file_distribution_factory,
-    file_content_unit_with_name_factory,
-    monitor_task,
-    download,
-):
-    """
-    Verify that a publication of an unversioned repository lists and serves the content as it was
-    when published, until the repository is published again.
-    """
-    distribution = file_distribution_factory(repository=unversioned_repo.pulp_href)
-    first_path, second_path = str(uuid.uuid4()), str(uuid.uuid4())
-    first = file_content_unit_with_name_factory(first_path)
-    second = file_content_unit_with_name_factory(second_path)
-
-    def publish():
-        body = {"repository": unversioned_repo.pulp_href}
-        monitor_task(file_bindings.PublicationsFileApi.create(body).task)
-
-    def manifest():
-        return download(distribution, "PULP_MANIFEST").decode()
-
-    _modify(file_bindings, monitor_task, unversioned_repo, add=[first])
-    publish()
-    publications = file_bindings.PublicationsFileApi.list(repository=unversioned_repo.pulp_href)
-    assert publications.count == 1
-    assert first_path in manifest()
-
-    # Content added after publishing is neither listed nor served
-    _modify(file_bindings, monitor_task, unversioned_repo, add=[second])
-    assert second_path not in manifest()
-    with pytest.raises(ClientResponseError) as exc:
-        download(distribution, second_path)
-    assert exc.value.status == 404
-
-    publish()
-    assert second_path in manifest()
-    assert hashlib.sha256(download(distribution, second_path)).hexdigest() == second.sha256
-
-    # Content removed after publishing is still listed and served
-    _modify(file_bindings, monitor_task, unversioned_repo, remove=[first])
-    assert first_path in manifest()
-    assert hashlib.sha256(download(distribution, first_path)).hexdigest() == first.sha256
-
-
-@pytest.mark.parallel
-def test_publication_patches_previous_manifest(
-    file_bindings,
-    unversioned_repo,
-    file_repository_factory,
-    file_distribution_factory,
-    file_content_unit_with_name_factory,
-    monitor_task,
-    download,
-):
-    """
-    Verify that a manifest patched from the previous publication equals one built from all
-    content.
-    """
-    kept, removed, added = (
-        file_content_unit_with_name_factory(str(uuid.uuid4())) for _ in range(3)
-    )
-
-    def publish(repo):
-        distribution = file_distribution_factory(repository=repo.pulp_href)
-        body = {"repository": repo.pulp_href}
-        monitor_task(file_bindings.PublicationsFileApi.create(body).task)
-        # The patch appends added entries, so the order differs from a full build
-        return set(download(distribution, "PULP_MANIFEST").decode().splitlines())
-
-    _modify(file_bindings, monitor_task, unversioned_repo, add=[kept, removed])
-    publish(unversioned_repo)
-    _modify(file_bindings, monitor_task, unversioned_repo, add=[added], remove=[removed])
-    patched = publish(unversioned_repo)
-
-    # Without a previous publication, the manifest is built from all content
-    other_repo = file_repository_factory(versioned=False)
-    _modify(file_bindings, monitor_task, other_repo, add=[kept, added])
-    full = publish(other_repo)
-
-    assert len(full) == 2
-    assert patched == full
-
-
 def _live_counts(repo_href, path):
     """Return (live leaf rows, live log rows) for a path via the manager shell."""
     import subprocess
@@ -364,7 +278,7 @@ def _live_counts(repo_href, path):
         "leaf = RepositoryContentArtifact.objects.filter("
         f"repository='{repo_uuid}', relative_path='{path}', is_dir=False).count();"
         "live = RepositoryContent.objects.filter("
-        f"repository='{repo_uuid}', version_added__isnull=True, removed_seq__isnull=True).count();"
+        f"repository='{repo_uuid}', version_added__isnull=True).count();"
         "print(leaf, live)"
     )
     process = subprocess.run(

@@ -27,10 +27,10 @@ def _add(repository, *content):
     version.add_content(Content.objects.filter(pk__in=[c.pk for c in content]))
 
 
-def _live_log_row(repository, content):
-    return RepositoryContent.objects.get(
+def _live_row_exists(repository, content):
+    return RepositoryContent.objects.filter(
         repository=repository, content=content, version_added__isnull=True
-    )
+    ).exists()
 
 
 def _leaf(repository, relative_path):
@@ -76,30 +76,30 @@ def test_add_content_writes_one_leaf_row_per_path(repository):
     assert leaf.content_artifact.content_id == content.pk
 
 
-def test_replace_path_tombstones_displaced_content(repository):
-    """Replacing the content at a path tombstones the displaced content in the log."""
+def test_replace_path_deletes_displaced_content(repository):
+    """Replacing the content at a path deletes the displaced content's membership row."""
     first = _content_at("p")
     second = _content_at("p")
     _add(repository, first)
     _add(repository, second)
 
     assert _leaf(repository, "p").content_artifact.content_id == second.pk
-    assert _live_log_row(repository, first).removed_seq is not None
-    assert _live_log_row(repository, second).removed_seq is None
+    assert _live_row_exists(repository, first) is False
+    assert _live_row_exists(repository, second) is True
 
 
 def test_replace_path_keeps_content_live_at_other_path(repository):
-    """A content unit referenced at another live path is NOT tombstoned when one path is replaced."""
+    """A content unit referenced at another live path is NOT deleted when one path is replaced."""
     multi = _content_at("p1", "p2")
     other = _content_at("p1")
     _add(repository, multi)
     _add(repository, other)
 
-    # p1 now served by `other`, but `multi` is still live via p2 -> not tombstoned
+    # p1 now served by `other`, but `multi` is still live via p2 -> not deleted
     assert _leaf(repository, "p1").content_artifact.content_id == other.pk
     assert _leaf(repository, "p2").content_artifact.content_id == multi.pk
-    assert _live_log_row(repository, multi).removed_seq is None
-    assert _live_log_row(repository, other).removed_seq is None
+    assert _live_row_exists(repository, multi) is True
+    assert _live_row_exists(repository, other) is True
 
 
 def _dir(repository, relative_path):
@@ -149,6 +149,25 @@ def test_removing_last_child_collapses_dirs(repository):
     version.remove_content(Content.objects.filter(pk=content.pk))
 
     assert not RepositoryContentArtifact.objects.filter(repository=repository).exists()
+
+
+def test_remove_then_readd_same_path(repository):
+    """After removing content, the slot is free: re-adding the same path succeeds and re-creates
+    the leaf and membership rows."""
+    first = _content_at("a/b/c.txt")
+    _add(repository, first)
+
+    version = repository.new_version()
+    version.remove_content(Content.objects.filter(pk=first.pk))
+
+    assert not RepositoryContentArtifact.objects.filter(repository=repository).exists()
+    assert _live_row_exists(repository, first) is False
+
+    second = _content_at("a/b/c.txt")
+    _add(repository, second)
+
+    assert _leaf(repository, "a/b/c.txt").content_artifact.content_id == second.pk
+    assert _live_row_exists(repository, second) is True
 
 
 def test_removing_non_last_child_keeps_dir(repository):
