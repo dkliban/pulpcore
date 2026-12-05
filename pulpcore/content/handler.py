@@ -716,11 +716,10 @@ class Handler:
             if publication and repo_version:
                 raise Exception("Either a repo_version or publication can be specified.")
             content_repo_ver = repo_version or publication.published_version
-            # An unversioned repository served at its current state lists directly from the
-            # RepositoryContentArtifact index: one (repository, parent_dir) scan returns the
-            # immediate children with metadata inline, O(children) instead of O(repo). A publication
-            # pinned to a past change sequence (``_seq`` set) falls through to the membership scan.
-            if isinstance(content_repo_ver, RepositoryMembership) and content_repo_ver._seq is None:
+            # An unversioned repository lists directly from the RepositoryContentArtifact index:
+            # one (repository, parent_dir) scan returns the immediate children with metadata inline,
+            # O(children) instead of O(repo).
+            if isinstance(content_repo_ver, RepositoryMembership):
                 return self._list_directory_from_index(content_repo_ver.repository, path)
             directory_list = set()
             dates = {}
@@ -991,7 +990,7 @@ class Handler:
             index_path = "{}index.html".format(rel_path)
 
             # Existence-only probe: select just the pk and stop at the first match.
-            if isinstance(repo_version, RepositoryMembership) and repo_version._seq is None:
+            if isinstance(repo_version, RepositoryMembership):
                 # Unversioned current state: a single point probe on the unique path index, so a
                 # no-match is a cheap empty lookup rather than an instance-wide ContentArtifact scan.
                 # The unique index leads with pulp_domain_id, so the domain predicate is required
