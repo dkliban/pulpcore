@@ -1,0 +1,137 @@
+"""Tests for the write path of unversioned content-grain key slots.
+
+These drive ``RepositoryMembership.add_content`` directly (without entering the context manager, so
+no plugin ``finalize_new_version`` runs) and exercise:
+
+- slot seeding for added content whose type has non-empty ``repo_key_fields``,
+- SQL duplicate detection within a single add,
+- newer-wins displacement of an already-live unit at the same key, via the Task-1 eviction trigger,
+- the keyless-type skip.
+
+They require the real test database (run with PULP_DATABASES__default__USER=postgres and
+-p no:pulpcore) because the seeding is server-side SQL and relies on the eviction trigger.
+"""
+
+from uuid import uuid4
+
+import pytest
+
+from pulpcore.app.models import (
+    ContentArtifact,
+    RepositoryContent,
+    RepositoryContentArtifact,
+    RepositoryContentKeySlot,
+)
+from pulpcore.exceptions import DuplicateContentInRepositoryError
+from pulpcore.plugin.models import Content, Repository
+
+from pulp_file.app.models import FileContent
+
+
+@pytest.fixture
+def repo(db):
+    r = Repository.objects.create(name=uuid4(), versioned=False)
+    r.CONTENT_TYPES = [FileContent]
+    return r
+
+
+@pytest.fixture
+def keyless_repo(db):
+    r = Repository.objects.create(name=uuid4(), versioned=False)
+    r.CONTENT_TYPES = [Content]
+    return r
+
+
+def _make_file(relative_path, digest=None):
+    """Create a FileContent plus a matching leaf ContentArtifact at ``relative_path``."""
+    fc = FileContent.objects.create(relative_path=relative_path, digest=digest or uuid4().hex)
+    ContentArtifact.objects.create(content=fc, relative_path=relative_path)
+    return fc
+
+
+def _slots(repo):
+    return RepositoryContentKeySlot.objects.filter(repository=repo)
+
+
+def _live_content_ids(repo):
+    return set(
+        RepositoryContent.objects.filter(
+            repository=repo, version_added__isnull=True
+        ).values_list("content_id", flat=True)
+    )
+
+
+def test_add_populates_slot(repo):
+    """Adding N distinct FileContent creates N slot rows with the right pulp_type and repo_key."""
+    files = [_make_file(f"dir/f{i}.txt") for i in range(3)]
+    qs = FileContent.objects.filter(pk__in=[f.pk for f in files])
+
+    m = repo.new_version()
+    m.add_content(qs)
+
+    slots = _slots(repo)
+    assert slots.count() == 3
+    assert set(slots.values_list("pulp_type", flat=True)) == {"file.file"}
+    assert set(slots.values_list("repo_key", flat=True)) == {f"dir/f{i}.txt" for i in range(3)}
+    # Each slot points at the content it was seeded from.
+    by_key = {s.repo_key: s.content_id for s in slots}
+    for f in files:
+        assert by_key[f.relative_path] == f.pk
+
+
+def test_add_in_batch_duplicate_raises(repo):
+    """Two added units with the same key (different digest) raise before any row is written."""
+    a = _make_file("same/path.txt", digest="a" * 64)
+    b = _make_file("same/path.txt", digest="b" * 64)
+    qs = FileContent.objects.filter(pk__in=[a.pk, b.pk])
+
+    m = repo.new_version()
+    with pytest.raises(DuplicateContentInRepositoryError):
+        m.add_content(qs)
+
+    # Nothing was written: no slot rows and no membership rows.
+    assert _slots(repo).count() == 0
+    assert _live_content_ids(repo) == set()
+
+
+def test_add_same_key_as_live_newer_wins(repo):
+    """Adding a newer unit at a live unit's key evicts the old unit and points the slot at the new."""
+    a = _make_file("app.jar", digest="a" * 64)
+    m = repo.new_version()
+    m.add_content(FileContent.objects.filter(pk=a.pk))
+
+    # Sanity: A is live and owns the slot.
+    assert _live_content_ids(repo) == {a.pk}
+
+    b = _make_file("app.jar", digest="b" * 64)
+    m.add_content(FileContent.objects.filter(pk=b.pk))
+
+    # Exactly one live unit at the key — the newer one.
+    assert _live_content_ids(repo) == {b.pk}
+
+    # The slot now points at B.
+    slot = _slots(repo).get(pulp_type="file.file", repo_key="app.jar")
+    assert slot.content_id == b.pk
+
+    # A's leaf was evicted; the single surviving leaf at the path belongs to B.
+    leaf = RepositoryContentArtifact.objects.get(
+        repository=repo, relative_path="app.jar", is_dir=False
+    )
+    assert leaf.content_artifact.content_id == b.pk
+    assert not RepositoryContentArtifact.objects.filter(
+        repository=repo, is_dir=False, content_artifact__content_id=a.pk
+    ).exists()
+
+
+def test_keyless_type_no_slot(keyless_repo):
+    """Adding content of a type whose repo_key_fields is empty creates no slot rows."""
+    assert Content.repo_key_fields == ()
+    contents = [Content.objects.create(pulp_type="core.content") for _ in range(2)]
+    qs = Content.objects.filter(pk__in=[c.pk for c in contents])
+
+    m = keyless_repo.new_version()
+    m.add_content(qs)
+
+    # Membership was written, but the keyless type is skipped by the seeding loop.
+    assert _live_content_ids(keyless_repo) == {c.pk for c in contents}
+    assert _slots(keyless_repo).count() == 0

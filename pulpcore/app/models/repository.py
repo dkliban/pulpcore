@@ -15,9 +15,10 @@ from asyncio_throttle import Throttler
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField, HStoreField
 from django.core.validators import MinValueValidator
-from django.db import models, transaction
-from django.db.models import F, Func, Q, Value
+from django.db import connection, models, transaction
+from django.db.models import Count, F, Func, Q, Value
 from django.utils import timezone
+from django_guid import get_guid
 from django_lifecycle import AFTER_UPDATE, BEFORE_CREATE, BEFORE_DELETE, BEFORE_UPDATE, hook
 from rest_framework.exceptions import APIException
 
@@ -34,6 +35,7 @@ from pulpcore.cache import Cache
 from pulpcore.constants import ALL_KNOWN_CONTENT_CHECKSUMS, PROTECTED_REPO_VERSION_MESSAGE
 from pulpcore.download.factory import DownloaderFactory
 from pulpcore.exceptions import ContentOverwriteError, ResourceImmutableError
+from pulpcore.exceptions.validation import DuplicateContentInRepositoryError
 
 from .base import BaseModel, MasterModel
 from .content import Artifact, Content, ContentArtifact, RemoteArtifact
@@ -1809,6 +1811,34 @@ def _split_path(relative_path):
     return parent_dir, child_name
 
 
+def repo_key_sql(type_obj):
+    """
+    Build the SQL expression that computes a content unit's ``repo_key`` from its ``repo_key_fields``.
+
+    The expression joins the type's ordered ``repo_key_fields``, resolved to their real database
+    columns through the model's ``_meta`` (NOT hardcoded), with a non-printable separator. Each value
+    is coalesced to the empty string so a NULL field keeps its position in the key rather than being
+    dropped, which would let two different tuples collide. ``repo_key`` IS the uniqueness key, so this
+    must be lossless — it is a positional concatenation, never a hash.
+
+    The returned expression references the columns unqualified, so it must be used in a statement whose
+    only (or innermost) table is the type's detail table. It lives here, in one place, because both the
+    write path (slot seeding) and the remove path compute the SAME key.
+
+    Args:
+        type_obj: A ``Content`` subclass with a non-empty ``repo_key_fields``.
+
+    Returns:
+        str: A PostgreSQL expression evaluating to the ``repo_key`` text.
+    """
+    meta = type_obj._meta
+    parts = []
+    for field_name in type_obj.repo_key_fields:
+        column = meta.get_field(field_name).column
+        parts.append("COALESCE(\"{}\"::text, '')".format(column))
+    return "concat_ws(E'\\x1f', {})".format(", ".join(parts))
+
+
 class RepositoryMembership:
     """
     The content of an unversioned repository, exposed through the RepositoryVersion interface.
@@ -1923,6 +1953,25 @@ class RepositoryMembership:
         self._check_content_types(to_add)
         if not to_add:
             return
+        repository = self.repository.cast()
+        # The content being added, as a subquery over the whole add — never materialized in Python.
+        # It is just the requested content that is not already live here, which equals ``to_add``, but
+        # expressed as a queryset so duplicate detection and slot seeding run server-side. The add set
+        # can be millions of rows, so a list/IN(...) of it would blow past the 65535-parameter limit.
+        added_content_qs = Content.objects.filter(pk__in=content).exclude(
+            pk__in=self._content_relationships().values("content_id")
+        )
+        # Detect in-add duplicates across the WHOLE add (not per membership chunk) and raise before
+        # writing anything, so a key collision inside one operation never half-applies.
+        self._check_in_add_duplicates(repository, added_content_qs)
+        # Seed/upsert the content-grain key slot BEFORE the new leaf rows are written. An
+        # ``ON CONFLICT ... DO UPDATE`` at an already-live key fires the Task-1 eviction trigger, which
+        # deletes the displaced unit's membership and leaf rows; doing it first means the new unit's
+        # leaves, written just below, are not caught by that eviction (newer-wins).
+        for type_obj in repository.CONTENT_TYPES:
+            if type_obj.repo_key_fields == ():
+                continue
+            self._seed_key_slots(type_obj, added_content_qs)
         # Sort so concurrent inserts take row locks in a consistent order, and process in bounded
         # batches so peak memory stays O(batch) model instances rather than O(len(to_add)).
         ordered_pks = sorted(to_add)
@@ -1940,6 +1989,78 @@ class RepositoryMembership:
         # Content removed and re-added through this instance is unchanged
         self._added |= to_add - self._removed
         self._removed -= to_add
+
+    def _check_in_add_duplicates(self, repository, added_content_qs):
+        """
+        Raise if two units being added in this operation collide on the same ``repo_key``.
+
+        The check is a SQL aggregate over the add set as a subquery, grouped by each keyed type's
+        ``repo_key_fields``; it never materializes the add set. Already-live collisions are NOT
+        duplicates here — those are resolved newer-wins by slot seeding, so only within-add groups of
+        more than one count.
+        """
+        duplicate_count = 0
+        for type_obj in repository.CONTENT_TYPES:
+            repo_key_fields = type_obj.repo_key_fields
+            if repo_key_fields == ():
+                continue
+            duplicate_groups = (
+                type_obj.objects.filter(
+                    pk__in=added_content_qs.filter(pulp_type=type_obj.get_pulp_type())
+                )
+                .values(*repo_key_fields)
+                .annotate(n=Count("pk"))
+                .filter(n__gt=1)
+            )
+            duplicate_count += duplicate_groups.count()
+        if duplicate_count:
+            raise DuplicateContentInRepositoryError(duplicate_count, get_guid())
+
+    def _seed_key_slots(self, type_obj, added_content_qs):
+        """
+        Insert or upsert the content-grain key slot for each added unit of ``type_obj``.
+
+        This is a server-side ``INSERT ... SELECT ... ON CONFLICT ... DO UPDATE`` that reads from the
+        type's detail table filtered by the add subquery, so the add set is never pulled into Python.
+        The columns and table name come from the model's ``_meta`` (safe identifiers), and the add set
+        is passed as a compiled, parameterized subquery (values are bound, never interpolated). On a
+        conflict with an already-live key, ``DO UPDATE SET content_id`` fires the eviction trigger.
+        """
+        meta = type_obj._meta
+        detail_table = meta.db_table
+        pk_column = meta.pk.column
+        slot_table = RepositoryContentKeySlot._meta.db_table
+        repo_key_expr = repo_key_sql(type_obj)
+        # Compile the add subquery (content pks of this type) to parameterized SQL. It selects from
+        # ``core_content``, a different table than ``detail_table``, so there is no alias collision.
+        add_subquery = added_content_qs.filter(pulp_type=type_obj.get_pulp_type()).values_list(
+            "pk", flat=True
+        )
+        sub_sql, sub_params = add_subquery.query.get_compiler(using=connection.alias).as_sql()
+        sql = (
+            'INSERT INTO "{slot_table}" '
+            '("pulp_id", "pulp_created", "pulp_last_updated", "repository_id", '
+            '"pulp_domain_id", "pulp_type", "repo_key", "content_id") '
+            "SELECT gen_random_uuid(), now(), now(), %s, %s, %s, {repo_key_expr}, "
+            '"{pk_column}" '
+            'FROM "{detail_table}" WHERE "{pk_column}" IN ({sub_sql}) '
+            'ON CONFLICT ("pulp_domain_id", "repository_id", "pulp_type", "repo_key") '
+            'DO UPDATE SET "content_id" = EXCLUDED."content_id", "pulp_last_updated" = now()'
+        ).format(
+            slot_table=slot_table,
+            repo_key_expr=repo_key_expr,
+            pk_column=pk_column,
+            detail_table=detail_table,
+            sub_sql=sub_sql,
+        )
+        params = [
+            self.repository.pk,
+            self.repository.pulp_domain_id,
+            type_obj.get_pulp_type(),
+            *sub_params,
+        ]
+        with connection.cursor() as cursor:
+            cursor.execute(sql, params)
 
     # todo: collision with the latest commit
     def remove_content(self, content):
