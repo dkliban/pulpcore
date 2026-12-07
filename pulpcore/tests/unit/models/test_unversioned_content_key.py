@@ -135,3 +135,83 @@ def test_keyless_type_no_slot(keyless_repo):
     # Membership was written, but the keyless type is skipped by the seeding loop.
     assert _live_content_ids(keyless_repo) == {c.pk for c in contents}
     assert _slots(keyless_repo).count() == 0
+
+
+# ---------------------------------------------------------------------------
+# Task 3: remove / set_content / FK cascade
+# ---------------------------------------------------------------------------
+
+
+def test_remove_deletes_slot(repo):
+    """Removing a subset of added content deletes their slots; survivors' slots remain."""
+    files = [_make_file(f"dir/f{i}.txt") for i in range(3)]
+    all_qs = FileContent.objects.filter(pk__in=[f.pk for f in files])
+
+    m = repo.new_version()
+    m.add_content(all_qs)
+
+    # Sanity: 3 slots seeded.
+    assert _slots(repo).count() == 3
+
+    # Remove the first two files.
+    to_remove = FileContent.objects.filter(pk__in=[files[0].pk, files[1].pk])
+    m.remove_content(to_remove)
+
+    # Their slots must be gone; the third slot must remain.
+    slots = _slots(repo)
+    assert slots.count() == 1
+    assert slots.get().repo_key == files[2].relative_path
+    assert slots.get().content_id == files[2].pk
+
+
+def test_set_content_replaces_slots(repo):
+    """set_content to a new set replaces slot rows to match exactly that set."""
+    files = [_make_file(f"file{i}.txt") for i in range(3)]
+    all_qs = FileContent.objects.filter(pk__in=[f.pk for f in files])
+
+    m = repo.new_version()
+    m.add_content(all_qs)
+    assert _slots(repo).count() == 3
+
+    # Replace the repository content with just the first two files.
+    new_set = FileContent.objects.filter(pk__in=[files[0].pk, files[1].pk])
+    m.set_content(new_set)
+
+    slots = _slots(repo)
+    assert slots.count() == 2
+    assert set(slots.values_list("repo_key", flat=True)) == {
+        files[0].relative_path,
+        files[1].relative_path,
+    }
+
+
+def test_fk_cascade(repo):
+    """Deleting a Content or its Repository cascade-deletes the matching slot rows."""
+    # --- Part 1: Content FK cascade (orphan path) ---
+    # Create a slot directly without a RepositoryContent row, simulating a dangling slot.
+    # RepositoryContent.content is PROTECT, so to test Content deletion we must NOT have
+    # a RepositoryContent row.  The slot's content FK is CASCADE.
+    f_orphan = _make_file("orphan.txt")
+    RepositoryContentKeySlot.objects.create(
+        repository=repo,
+        pulp_type=FileContent.get_pulp_type(),
+        repo_key=f_orphan.relative_path,
+        content=f_orphan,
+    )
+    assert _slots(repo).count() == 1
+
+    # Deleting the Content object (no RepositoryContent row → no PROTECT block)
+    # must cascade-delete its slot row.
+    f_orphan.delete()
+    assert _slots(repo).count() == 0
+
+    # --- Part 2: Repository FK cascade ---
+    # Add a content unit via the normal path; then delete the whole repository.
+    f_live = _make_file("live.txt")
+    m = repo.new_version()
+    m.add_content(FileContent.objects.filter(pk=f_live.pk))
+    assert _slots(repo).count() == 1
+
+    repo_pk = repo.pk
+    repo.delete()
+    assert RepositoryContentKeySlot.objects.filter(repository_id=repo_pk).count() == 0

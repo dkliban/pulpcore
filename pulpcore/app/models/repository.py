@@ -2062,6 +2062,53 @@ class RepositoryMembership:
         with connection.cursor() as cursor:
             cursor.execute(sql, params)
 
+    def _remove_key_slots(self, content, repository):
+        """
+        Delete content-grain key slot rows for the content units being removed.
+
+        Server-side DELETE using the same ``repo_key_sql`` helper as ``_seed_key_slots`` so the
+        key computed on remove is guaranteed to match the key written on add. The removed set is
+        kept as a subquery (never materialized into Python) to mirror the add path's approach.
+        Types with empty ``repo_key_fields`` are skipped — they never have slots.
+        """
+        slot_table = RepositoryContentKeySlot._meta.db_table
+        # Normalize to a Content queryset so the subquery selects from core_content regardless of
+        # whether the caller passed a Content or Content-subclass queryset.
+        remove_content_qs = Content.objects.filter(pk__in=content)
+        for type_obj in repository.CONTENT_TYPES:
+            if type_obj.repo_key_fields == ():
+                continue
+            meta = type_obj._meta
+            detail_table = meta.db_table
+            pk_column = meta.pk.column
+            repo_key_expr = repo_key_sql(type_obj)
+            # Compile the remove subquery: pks of this type among the content being removed.
+            remove_subq = remove_content_qs.filter(
+                pulp_type=type_obj.get_pulp_type()
+            ).values_list("pk", flat=True)
+            sub_sql, sub_params = remove_subq.query.get_compiler(using=connection.alias).as_sql()
+            sql = (
+                'DELETE FROM "{slot_table}" '
+                'WHERE "repository_id" = %s AND "pulp_type" = %s '
+                'AND "repo_key" IN ('
+                'SELECT {repo_key_expr} FROM "{detail_table}" '
+                'WHERE "{pk_column}" IN ({sub_sql})'
+                ")"
+            ).format(
+                slot_table=slot_table,
+                repo_key_expr=repo_key_expr,
+                detail_table=detail_table,
+                pk_column=pk_column,
+                sub_sql=sub_sql,
+            )
+            params = [
+                self.repository.pk,
+                type_obj.get_pulp_type(),
+                *sub_params,
+            ]
+            with connection.cursor() as cursor:
+                cursor.execute(sql, params)
+
     # todo: collision with the latest commit
     def remove_content(self, content):
         self._check_mutable(content)
@@ -2069,6 +2116,9 @@ class RepositoryMembership:
         removed = set(rows.values_list("content_id", flat=True))
         if not removed:
             return
+        repository = self.repository.cast()
+        # Delete the key slots for the removed units before tearing down the membership rows.
+        self._remove_key_slots(content, repository)
         # Removed content is deleted outright (no tombstones). ``rows`` already selects exactly the
         # live relations being removed, so delete them directly rather than re-filtering by the
         # (potentially huge) ``removed`` set.
