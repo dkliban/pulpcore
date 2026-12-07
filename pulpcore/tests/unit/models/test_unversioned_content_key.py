@@ -215,3 +215,76 @@ def test_fk_cascade(repo):
     repo_pk = repo.pk
     repo.delete()
     assert RepositoryContentKeySlot.objects.filter(repository_id=repo_pk).count() == 0
+
+
+# ---------------------------------------------------------------------------
+# Task 3 fix: regression tests for remove-path slot scoping
+# ---------------------------------------------------------------------------
+
+
+def test_remove_nonmember_same_key_keeps_live_slot(repo):
+    """
+    Mixed remove_content queryset: a non-member that shares a repo_key with a live survivor must NOT
+    cause the survivor's slot to be deleted.
+
+    Three content units:
+      - C lives at key K in this repo (slot→C); must NOT be touched.
+      - B_other lives at key K2 in this repo; will be explicitly removed.
+      - A has the same repo_key K as C but was NEVER added to this repo.
+
+    Calling remove_content([A, B_other]) (a mixed queryset that includes both a non-member and a
+    genuine member) must remove only B_other's slot.  C's slot at K must survive intact.
+
+    Note: passing ONLY A (with no genuine member) would hit the early-return guard in remove_content
+    (`if not removed: return`) and never reach _remove_key_slots, so the bug is only triggered by
+    this mixed-queryset scenario.
+    """
+    c = _make_file("shared/path.txt", digest="c" * 64)
+    b_other = _make_file("other/path.txt", digest="b" * 64)
+    m = repo.new_version()
+    m.add_content(FileContent.objects.filter(pk__in=[c.pk, b_other.pk]))
+
+    # Sanity: both are live.
+    assert _live_content_ids(repo) == {c.pk, b_other.pk}
+    assert _slots(repo).count() == 2
+    assert _slots(repo).get(repo_key="shared/path.txt").content_id == c.pk
+
+    # A is a non-member that collides on repo_key K with the live member C.
+    a = _make_file("shared/path.txt", digest="a" * 64)
+    assert a.pk not in _live_content_ids(repo)
+
+    # Remove [A (non-member at K), B_other (member at K2)] as a mixed queryset.
+    # B_other must be removed; C's slot at K must NOT be deleted.
+    m.remove_content(FileContent.objects.filter(pk__in=[a.pk, b_other.pk]))
+
+    # C must still be live and C's slot must still point at C.
+    assert _live_content_ids(repo) == {c.pk}
+    slot_k = _slots(repo).get(repo_key="shared/path.txt")
+    assert slot_k.content_id == c.pk
+    # B_other's slot must be gone.
+    assert not _slots(repo).filter(repo_key="other/path.txt").exists()
+
+
+def test_newer_wins_then_remove_is_consistent(repo):
+    """
+    add A → add B (newer-wins, A evicted) → remove B: slot and membership for K are both gone;
+    A must NOT silently reappear.
+    """
+    a = _make_file("lib.jar", digest="a" * 64)
+    b = _make_file("lib.jar", digest="b" * 64)
+    m = repo.new_version()
+
+    # Add A: A is live, slot→A.
+    m.add_content(FileContent.objects.filter(pk=a.pk))
+    assert _live_content_ids(repo) == {a.pk}
+
+    # Add B: newer-wins, A evicted, slot→B.
+    m.add_content(FileContent.objects.filter(pk=b.pk))
+    assert _live_content_ids(repo) == {b.pk}
+    assert _slots(repo).get(repo_key="lib.jar").content_id == b.pk
+
+    # Remove B: slot and membership must both be gone; A must NOT reappear.
+    m.remove_content(FileContent.objects.filter(pk=b.pk))
+
+    assert _live_content_ids(repo) == set()
+    assert _slots(repo).filter(repo_key="lib.jar").count() == 0

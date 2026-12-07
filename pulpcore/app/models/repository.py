@@ -2118,7 +2118,11 @@ class RepositoryMembership:
             return
         repository = self.repository.cast()
         # Delete the key slots for the removed units before tearing down the membership rows.
-        self._remove_key_slots(content, repository)
+        # Use Content.objects.filter(pk__in=removed) rather than the raw ``content`` queryset so
+        # that non-members in ``content`` whose repo_key collides with a live survivor do not
+        # accidentally delete that survivor's slot.  ``removed`` is already the intersection of
+        # ``content`` with actual live members, so this is safe and correct.
+        self._remove_key_slots(Content.objects.filter(pk__in=removed), repository)
         # Removed content is deleted outright (no tombstones). ``rows`` already selects exactly the
         # live relations being removed, so delete them directly rather than re-filtering by the
         # (potentially huge) ``removed`` set.
