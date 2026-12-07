@@ -6,6 +6,7 @@ added in migration 0171.
 A leaf row at ``a/b`` and a directory row at ``a/b/`` both normalize to ``a/b`` after the
 trailing-slash strip, so the index treats them as the same slot and rejects the second insert.
 """
+
 from uuid import uuid4
 
 import pytest
