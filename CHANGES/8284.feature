@@ -1,0 +1,1 @@
+Added ``RepositoryContentKeySlot`` model and ``rcks_evict_displaced`` DB trigger to maintain a content-grain key slot for unversioned repositories, automatically evicting a displaced content unit's live membership and all its path-index leaf rows when the slot is updated.

@@ -1010,6 +1010,48 @@ class RepositoryContentArtifact(BaseModel):
         ]
 
 
+class RepositoryContentKeySlot(BaseModel):
+    """
+    The content-grain key slot of an unversioned repository.
+
+    One row per unique ``(pulp_domain, repository, pulp_type, repo_key)`` tuple, where
+    ``repo_key`` is a digest of the content unit's ``repo_key_fields``. When a new content unit
+    displaces an old one at the same slot (by updating ``content_id``), the ``rcks_evict_displaced``
+    DB trigger deletes the displaced unit's live ``RepositoryContent`` membership and all its leaf
+    ``RepositoryContentArtifact`` rows, keeping the path index consistent without any
+    application-level coordination.
+
+    Fields:
+
+        pulp_type (models.TextField): The content type string (e.g., ``"file.file"``).
+        repo_key (models.TextField): Digest of the content unit's ``repo_key_fields``.
+
+    Relations:
+
+        repository (models.ForeignKey): The unversioned repository this slot belongs to.
+        pulp_domain (models.ForeignKey): The domain the slot is a part of.
+        content (models.ForeignKey): The content unit currently occupying the slot.
+    """
+
+    repository = models.ForeignKey(
+        "Repository", on_delete=models.CASCADE, related_name="content_key_slots"
+    )
+    pulp_domain = models.ForeignKey("Domain", default=get_domain_pk, on_delete=models.PROTECT)
+    pulp_type = models.TextField()
+    repo_key = models.TextField()
+    content = models.ForeignKey(
+        "Content", on_delete=models.CASCADE, related_name="key_slots"
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["pulp_domain", "repository", "pulp_type", "repo_key"],
+                name="unique_repository_content_key_slot",
+            ),
+        ]
+
+
 class RepositoryVersionQuerySet(models.QuerySet):
     """A queryset that provides repository version filtering methods."""
 
