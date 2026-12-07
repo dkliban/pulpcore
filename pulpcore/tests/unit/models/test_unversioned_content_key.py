@@ -55,9 +55,9 @@ def _slots(repo):
 
 def _live_content_ids(repo):
     return set(
-        RepositoryContent.objects.filter(
-            repository=repo, version_added__isnull=True
-        ).values_list("content_id", flat=True)
+        RepositoryContent.objects.filter(repository=repo, version_added__isnull=True).values_list(
+            "content_id", flat=True
+        )
     )
 
 

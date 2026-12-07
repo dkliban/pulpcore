@@ -54,9 +54,7 @@ def test_in_add_duplicate_raises(
     assert task.state == "failed"
     desc = task.error.get("description", "")
     # DuplicateContentInRepositoryError carries error_code PLP0022.
-    assert "PLP0022" in desc, (
-        f"Expected PLP0022 in task error description, got: {desc!r}"
-    )
+    assert "PLP0022" in desc, f"Expected PLP0022 in task error description, got: {desc!r}"
 
 
 @pytest.mark.parallel

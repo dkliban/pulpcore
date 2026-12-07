@@ -1053,9 +1053,7 @@ class RepositoryContentKeySlot(BaseModel):
     pulp_domain = models.ForeignKey("Domain", default=get_domain_pk, on_delete=models.PROTECT)
     pulp_type = models.TextField()
     repo_key = models.TextField()
-    content = models.ForeignKey(
-        "Content", on_delete=models.CASCADE, related_name="key_slots"
-    )
+    content = models.ForeignKey("Content", on_delete=models.CASCADE, related_name="key_slots")
 
     class Meta:
         constraints = [
@@ -1990,10 +1988,7 @@ class RepositoryMembership:
         for start in range(0, len(ordered_pks), MEMBERSHIP_BATCH_SIZE):
             chunk = ordered_pks[start : start + MEMBERSHIP_BATCH_SIZE]
             RepositoryContent.objects.bulk_create(
-                [
-                    RepositoryContent(repository=self.repository, content_id=pk)
-                    for pk in chunk
-                ],
+                [RepositoryContent(repository=self.repository, content_id=pk) for pk in chunk],
                 ignore_conflicts=True,
                 batch_size=MEMBERSHIP_BATCH_SIZE,
             )
@@ -2104,9 +2099,9 @@ class RepositoryMembership:
             pk_column = meta.pk.column
             repo_key_expr = repo_key_sql(type_obj)
             # Compile the remove subquery: pks of this type among the content being removed.
-            remove_subq = remove_content_qs.filter(
-                pulp_type=type_obj.get_pulp_type()
-            ).values_list("pk", flat=True)
+            remove_subq = remove_content_qs.filter(pulp_type=type_obj.get_pulp_type()).values_list(
+                "pk", flat=True
+            )
             sub_sql, sub_params = remove_subq.query.get_compiler(using=connection.alias).as_sql()
             sql = (
                 'DELETE FROM "{slot_table}" '
