@@ -2049,13 +2049,22 @@ class RepositoryMembership:
             "pk", flat=True
         )
         sub_sql, sub_params = add_subquery.query.get_compiler(using=connection.alias).as_sql()
+        # ``DISTINCT ON (repo_key)`` collapses any add-set rows that share a key to a single row, so
+        # this one INSERT can never propose two rows with the same conflict target — which PostgreSQL
+        # rejects outright ("ON CONFLICT DO UPDATE command cannot affect row a second time"). In-add
+        # duplicates are already rejected by ``_check_in_add_duplicates`` before we get here, so this is
+        # defense in depth: it guarantees seeding degrades to newer-wins rather than a raw DB error even
+        # if seeding is ever reached with a same-key pair. The ``ORDER BY`` makes the kept row
+        # deterministic (lowest pk per key).
         sql = (
             'INSERT INTO "{slot_table}" '
             '("pulp_id", "pulp_created", "pulp_last_updated", "repository_id", '
             '"pulp_domain_id", "pulp_type", "repo_key", "content_id") '
-            "SELECT gen_random_uuid(), now(), now(), %s, %s, %s, {repo_key_expr}, "
+            "SELECT DISTINCT ON ({repo_key_expr}) "
+            "gen_random_uuid(), now(), now(), %s, %s, %s, {repo_key_expr}, "
             '"{pk_column}" '
             'FROM "{detail_table}" WHERE "{pk_column}" IN ({sub_sql}) '
+            'ORDER BY {repo_key_expr}, "{pk_column}" '
             'ON CONFLICT ("pulp_domain_id", "repository_id", "pulp_type", "repo_key") '
             'DO UPDATE SET "content_id" = EXCLUDED."content_id", "pulp_last_updated" = now()'
         ).format(

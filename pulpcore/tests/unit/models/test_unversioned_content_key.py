@@ -288,3 +288,25 @@ def test_newer_wins_then_remove_is_consistent(repo):
 
     assert _live_content_ids(repo) == set()
     assert _slots(repo).filter(repo_key="lib.jar").count() == 0
+
+
+def test_seed_key_slots_dedupes_within_one_statement(repo):
+    """Seeding must never emit a raw PostgreSQL ``ON CONFLICT ... cannot affect row a second time``.
+
+    Detection (``_check_in_add_duplicates``) normally raises PLP0022 before seeding runs, so
+    ``_seed_key_slots`` never sees two added units sharing a ``repo_key``. This test drives
+    ``_seed_key_slots`` directly — the path a would-be bypass of detection would take — with two new
+    units at the same ``relative_path`` and asserts the single INSERT ... SELECT ... ON CONFLICT does
+    not touch one conflict target twice: it must dedupe to a single slot row instead of erroring.
+    """
+    a = _make_file("same.jar", digest="a" * 64)
+    b = _make_file("same.jar", digest="b" * 64)
+    added_content_qs = Content.objects.filter(pk__in=[a.pk, b.pk])
+
+    m = repo.new_version()
+    # Call seeding directly, bypassing detection, to exercise the defense in the SQL itself.
+    m._seed_key_slots(FileContent, added_content_qs)
+
+    slot = _slots(repo).get(pulp_type="file.file", repo_key="same.jar")
+    assert slot.content_id in {a.pk, b.pk}
+    assert _slots(repo).filter(repo_key="same.jar").count() == 1
