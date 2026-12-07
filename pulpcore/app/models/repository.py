@@ -996,12 +996,24 @@ class RepositoryContentArtifact(BaseModel):
     size = models.BigIntegerField(null=True)
     last_modified = models.DateTimeField(null=True)
     child_count = models.PositiveIntegerField(default=0)
+    # Postgres stored generated column: relative_path with any trailing '/' stripped.
+    # A file row ("a/b", is_dir=False) and a directory row ("a/b/", is_dir=True) normalize to
+    # the same value and are rejected by unique_rca_normalized_path below.
+    normalized_path = models.GeneratedField(
+        expression=Func(F("relative_path"), Value("/"), function="RTRIM"),
+        output_field=models.TextField(),
+        db_persist=True,
+    )
 
     class Meta:
         constraints = [
             models.UniqueConstraint(
                 fields=["pulp_domain", "repository", "relative_path"],
                 name="unique_repository_content_artifact_path",
+            ),
+            models.UniqueConstraint(
+                fields=["pulp_domain", "repository", "normalized_path"],
+                name="unique_rca_normalized_path",
             ),
         ]
         indexes = [
