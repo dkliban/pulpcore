@@ -8,8 +8,8 @@ collision (two units at the same key in one modify call) raises
 ``DuplicateContentInRepositoryError`` (PLP0022) instead.
 
 The tests in ``TestUnversionedContentKeySlotHTTP`` verify behavior through the HTTP
-content-serving layer and therefore require filesystem storage, following the same
-convention as ``TestUnversionedFileSystemStorage`` in ``test_cdn_cache_validation.py``.
+content-serving layer and are machine-skipped on non-filesystem storage (same convention
+as ``TestUnversionedFileSystemStorage`` in ``test_cdn_cache_validation.py``).
 The ``test_in_add_duplicate_raises`` test only exercises the API task outcome and does
 not require any storage type.
 """
@@ -53,9 +53,9 @@ def test_in_add_duplicate_raises(
     task = exc_info.value.task
     assert task.state == "failed"
     desc = task.error.get("description", "")
-    # DuplicateContentInRepositoryError carries error_code PLP0022
-    assert "PLP0022" in desc or "duplicate" in desc.lower(), (
-        f"Expected PLP0022 / duplicate in task error description, got: {desc!r}"
+    # DuplicateContentInRepositoryError carries error_code PLP0022.
+    assert "PLP0022" in desc, (
+        f"Expected PLP0022 in task error description, got: {desc!r}"
     )
 
 
@@ -63,19 +63,17 @@ def test_in_add_duplicate_raises(
 class TestUnversionedContentKeySlotHTTP:
     """Content-key slot behavior verified through the HTTP content-serving layer.
 
-    Each test distributes an unversioned repository and fetches the served file directly,
-    comparing SHA-256 digests to prove which content unit is live.  The tests use
-    allow_redirects=True so they work for both filesystem storage (direct 200) and S3
-    non-redirect storage (content app streams from S3 with 200).  For S3 redirect mode
-    (REDIRECT_TO_OBJECT_STORAGE=True) the content app issues a 302; allow_redirects=True
-    follows the redirect to the signed S3 URL, which is accessible from within the container
-    since the S3 endpoint is a local minio instance.
+    Each test distributes an unversioned repository, fetches the served file directly, and
+    compares SHA-256 digests to prove which content unit is live.  Requires filesystem
+    storage so that the content app serves file bytes directly (no object-storage redirect),
+    following the same convention as ``TestUnversionedFileSystemStorage`` in
+    ``test_cdn_cache_validation.py``.
     """
 
-    # No storage-type guard: allow_redirects=True handles both filesystem (200 direct)
-    # and S3 redirect mode (302 → signed minio URL, which is accessible from the container
-    # at http://host.containers.internal:9000).  If the minio endpoint is not reachable
-    # from your environment, skip manually with -k 'not TestUnversionedContentKeySlotHTTP'.
+    @pytest.fixture(autouse=True)
+    def require_filesystem_storage(self, pulp_settings):
+        if pulp_settings.STORAGES["default"]["BACKEND"] != "pulpcore.app.models.storage.FileSystem":
+            pytest.skip("Requires filesystem storage")
 
     def test_newer_wins(
         self,
@@ -142,11 +140,14 @@ class TestUnversionedContentKeySlotHTTP:
         distribution_base_url,
         monitor_task,
     ):
-        """Removing the only unit at a key makes the path unreachable (slot is deleted).
+        """Removing the only live unit at a key makes the path unreachable (API-observable).
 
-        Without slot cleanup on remove the RepositoryContentKeySlot row would be left
-        dangling.  This test confirms ``_remove_key_slots`` fires and the content app
-        returns 404 once the unit is removed.
+        This test verifies the API-observable effect: after ``remove_content_units`` the
+        content app returns 404 at the path.  The internal ``RepositoryContentKeySlot`` row
+        deletion itself is covered by the unit test
+        ``pulpcore/tests/unit/models/test_unversioned_content_key.py::test_remove_deletes_slot``.
+        A dangling slot is not API-observable independently (the FK CASCADE and the
+        newer-wins trigger both mask it), so this test focuses on the HTTP 404 outcome.
         """
         repo = file_repository_factory(versioned=False)
 
